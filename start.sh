@@ -1,4 +1,5 @@
-set -euo pipefail
+#!/usr/bin/env bash
+set -eu
 
 for arg in "$@"; do
   case "$arg" in
@@ -28,7 +29,7 @@ EOF
   esac
 done
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 NODE_BIN="$(readlink -f "$(command -v node)")"
 
 exec sudo "$NODE_BIN" "$SCRIPT_DIR/tools/host.js" "$@"

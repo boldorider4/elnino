@@ -7,21 +7,9 @@ const os = require('os');
 const path = require('path');
 const { parseArgs } = require('util');
 
-const options = {
-  help: { type: 'boolean', short: 'h', default: false },
-  root: { type: 'string', default: '.' },
-  ip: { type: 'string' },
-  port: { type: 'string', default: '443' },
-  'dns-port': { type: 'string', default: '53' },
-  upstream: { type: 'string', default: '8.8.8.8' },
-  'no-block-psn': { type: 'boolean', default: false },
-  cert: { type: 'string' },
-  log: { type: 'string' },
-  payloads: { type: 'string' },
-  'payload-delay': { type: 'string', default: '2' },
-};
-const { values: args } = parseArgs({ options, allowPositionals: false });
-if (args.help) {
+const rawArgs = process.argv.slice(2);
+
+function printHelp() {
   console.log(`Usage: host.js --ip <host LAN address> [options]
 
 Serves the ElNino page over HTTPS and spoofs PlayStation DNS to this machine.
@@ -37,12 +25,30 @@ Options:
   --cert <path>            combined certificate + private key PEM
                            (default: <root>/certs/localhost.pem)
   --log <path>             append logs to this file
-  --payloads <files>       comma-separated ELF files to send to the console
-                           ELF loader on TCP 9021 after the Users Guide opens
+  --payloads <files>       comma-separated ELF files to send to the console's
+                           ELF loader on TCP 9021 after the User's Guide opens
   --payload-delay <sec>    seconds to wait before each payload (default: 2)
   -h, --help               show this help and exit`);
+}
+
+if (rawArgs.includes('--help') || rawArgs.includes('-h')) {
+  printHelp();
   process.exit(0);
 }
+
+const options = {
+  root: { type: 'string', default: '.' },
+  ip: { type: 'string' },
+  port: { type: 'string', default: '443' },
+  'dns-port': { type: 'string', default: '53' },
+  upstream: { type: 'string', default: '8.8.8.8' },
+  'no-block-psn': { type: 'boolean', default: false },
+  cert: { type: 'string' },
+  log: { type: 'string' },
+  payloads: { type: 'string' },
+  'payload-delay': { type: 'string', default: '2' },
+};
+const { values: args } = parseArgs({ options, args: rawArgs, allowPositionals: false });
 if (!args.ip) {
   console.error('missing --ip <host LAN address>');
   process.exit(1);
