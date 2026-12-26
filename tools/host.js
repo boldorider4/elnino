@@ -2,39 +2,87 @@
 const dgram = require('dgram');
 const fs = require('fs');
 const https = require('https');
+const net = require('net');
+const os = require('os');
 const path = require('path');
 const { parseArgs } = require('util');
 
 const options = {
   root: { type: 'string', default: '.' },
   ip: { type: 'string' },
-  bind: { type: 'string' },
   port: { type: 'string', default: '443' },
   'dns-port': { type: 'string', default: '53' },
-  upstream: { type: 'string', default: '192.168.2.1' },
+  upstream: { type: 'string', default: '8.8.8.8' },
+  'no-block-psn': { type: 'boolean', default: false },
   cert: { type: 'string' },
   log: { type: 'string' },
+  payloads: { type: 'string' },
+  'payload-delay': { type: 'string', default: '2' },
 };
 const { values: args } = parseArgs({ options, allowPositionals: false });
 if (!args.ip) {
   console.error('missing --ip <host LAN address>');
   process.exit(1);
 }
+if (!net.isIPv4(args.ip)) {
+  console.error(`invalid --ip <host LAN address>: ${args.ip}`);
+  process.exit(1);
+}
 const root = path.resolve(args.root);
 const ip = args.ip;
-const bind = args.bind || ip;
 const port = Number(args.port);
 const dnsPort = Number(args['dns-port']);
 const upstream = args.upstream;
+const blockPsn = !args['no-block-psn'];
 const certPath = args.cert || path.join(root, 'certs', 'localhost.pem');
 const logFile = args.log || null;
+const payloadDelayMs = Number(args['payload-delay']) * 1000;
+if (!Number.isFinite(payloadDelayMs) || payloadDelayMs < 0) {
+  console.error('invalid --payload-delay');
+  process.exit(1);
+}
+if (!Number.isInteger(port) || port < 1 || port > 65535) {
+  console.error('invalid --port');
+  process.exit(1);
+}
+if (!Number.isInteger(dnsPort) || dnsPort < 1 || dnsPort > 65535) {
+  console.error('invalid --dns-port');
+  process.exit(1);
+}
 
-const HOST_MATCH = 'manuals.playstation';
-const BLOCK_MATCHES = ['playstation', 'sonyentertainmentnetwork', 'scea'];
-const QTYPE_A = 1;
-const QCLASS_IN = 1;
-const RESPONSE_FLAGS = 0x8580;
-const NXDOMAIN_FLAGS = 0x8183;
+const PAYLOAD_PORT = 9021;
+const PAYLOAD_CONNECT_TIMEOUT_MS = 5000;
+const PAYLOAD_RETRY_INTERVAL_MS = 2000;
+const PAYLOAD_RETRY_TIMEOUT_MS = 180000;
+
+function expandHome(value) {
+  if (value === '~') return os.homedir();
+  if (value.startsWith('~/')) return path.join(os.homedir(), value.slice(2));
+  return value;
+}
+
+let payloadFiles = null;
+if (args.payloads !== undefined) {
+  payloadFiles = args.payloads
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0)
+    .map((entry) => path.resolve(expandHome(entry)));
+  if (payloadFiles.length === 0) {
+    console.error('--payloads requires at least one file');
+    process.exit(1);
+  }
+  for (const file of payloadFiles) {
+    try {
+      if (!fs.statSync(file).isFile()) {
+        throw new Error('not a file');
+      }
+    } catch (error) {
+      console.error(`payload file not found: ${file}`);
+      process.exit(1);
+    }
+  }
+}
 
 const MIME = {
   '.css': 'text/css; charset=utf-8',
@@ -55,7 +103,57 @@ function log(message) {
   }
 }
 
-function readName(message, offset) {
+// --- DNS policy ------------------------------------------------------------
+
+// Explicitly whitelisted hosts bypass BLOCK_PATTERNS and are forwarded upstream.
+const WHITELIST_HOSTS = [];
+// Domains always resolved to this machine (the PS5 User's Guide manual hosts).
+const ALLOWED_HOSTS = ['manuals.playstation.net', 'manuals.playstation.sony.com'];
+// Label-aware block patterns for Sony/PlayStation domains.
+const BLOCK_PATTERNS = ['playstation', 'sonyentertainmentnetwork', 'sony.com', 'scea'];
+
+const UPSTREAM_PORT = 53;
+const UPSTREAM_TIMEOUT_MS = 3000;
+const DNS_TTL = 300;
+const QTYPE_A = 1;
+const QCLASS_IN = 1;
+
+function normalizeHost(entry) {
+  let value = String(entry || '').trim();
+  if (!value) return '';
+  try {
+    value = value.includes('://')
+      ? new URL(value).hostname
+      : new URL('//' + value).hostname;
+  } catch (error) {}
+  return value.replace(/\.$/, '').toLowerCase();
+}
+
+const WHITELIST_SET = new Set(WHITELIST_HOSTS.map(normalizeHost).filter(Boolean));
+const ALLOWED_SET = new Set(ALLOWED_HOSTS.map(normalizeHost).filter(Boolean));
+
+function hostMatches(name, host) {
+  return name === host || name.endsWith('.' + host);
+}
+
+function matchesPattern(name, pattern) {
+  const labels = name.split('.');
+  const pat = pattern.split('.');
+  if (pat.length > labels.length) return false;
+  for (let i = 0; i <= labels.length - pat.length; i += 1) {
+    let matched = true;
+    for (let j = 0; j < pat.length; j += 1) {
+      if (labels[i + j] !== pat[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return true;
+  }
+  return false;
+}
+
+function readDnsName(message, offset) {
   const labels = [];
   let position = offset;
   let endOffset = null;
@@ -89,112 +187,310 @@ function readName(message, offset) {
     if (position + 1 + length > message.length) {
       throw new Error('truncated label');
     }
-    labels.push(message.subarray(position + 1, position + 1 + length).toString('ascii'));
+    const label = message
+      .subarray(position + 1, position + 1 + length)
+      .toString('latin1')
+      .toLowerCase();
+    labels.push(label);
     position += length + 1;
   }
-  return { name: labels.join('.'), endOffset: endOffset === null ? position : endOffset };
+  return {
+    name: labels.join('.'),
+    endOffset: endOffset === null ? position : endOffset,
+  };
 }
 
-function parseQuestion(message) {
+function parseDnsQuery(message) {
   if (message.length < 12) {
     throw new Error('short header');
   }
-  const id = message.subarray(0, 2);
+  const id = Buffer.from(message.subarray(0, 2));
   const flags = message.readUInt16BE(2);
   const qdcount = message.readUInt16BE(4);
-  const { name, endOffset } = readName(message, 12);
-  if (endOffset + 4 > message.length) {
-    throw new Error('truncated question');
+  if (qdcount < 1) {
+    throw new Error('no questions');
   }
-  const qtype = message.readUInt16BE(endOffset);
-  const qclass = message.readUInt16BE(endOffset + 2);
-  return { id, flags, qdcount, name, qtype, qclass, questionEnd: endOffset + 4 };
+  let offset = 12;
+  const questions = [];
+  for (let i = 0; i < qdcount; i += 1) {
+    const parsed = readDnsName(message, offset);
+    if (parsed.endOffset + 4 > message.length) {
+      throw new Error('truncated question');
+    }
+    const qtype = message.readUInt16BE(parsed.endOffset);
+    const qclass = message.readUInt16BE(parsed.endOffset + 2);
+    questions.push({ name: parsed.name, qtype, qclass });
+    offset = parsed.endOffset + 4;
+  }
+  return { id, flags, qdcount, questions, end: offset };
 }
 
-function buildResponse(id, flags, counts, question, answer) {
+function encodeDnsName(name) {
+  const parts = [];
+  for (const label of name.split('.')) {
+    if (!label) continue;
+    const bytes = Buffer.from(label, 'latin1');
+    parts.push(Buffer.from([bytes.length]), bytes);
+  }
+  parts.push(Buffer.from([0]));
+  return Buffer.concat(parts);
+}
+
+function buildSoaRecord(name) {
+  const mname = encodeDnsName('ns.' + name);
+  const rname = encodeDnsName('root.' + name);
+  const fields = Buffer.alloc(20);
+  fields.writeUInt32BE(1, 0);
+  fields.writeUInt32BE(600, 4);
+  fields.writeUInt32BE(600, 8);
+  fields.writeUInt32BE(86400, 12);
+  fields.writeUInt32BE(60, 16);
+  const rdata = Buffer.concat([mname, rname, fields]);
+  const header = Buffer.alloc(10);
+  header.writeUInt16BE(6, 0); // SOA
+  header.writeUInt16BE(QCLASS_IN, 2);
+  header.writeUInt32BE(60, 4);
+  header.writeUInt16BE(rdata.length, 8);
+  return Buffer.concat([encodeDnsName(name), header, rdata]);
+}
+
+function buildDnsResponse(query, questionBytes, options = {}) {
+  const answerIp = options.ip || null;
+  const rcode = options.rcode || 0;
+  const soaName = options.soaName || null;
+  let answer = Buffer.alloc(0);
+  let authority = Buffer.alloc(0);
+  let ancount = 0;
+  let nscount = 0;
+
+  if (answerIp && rcode === 0) {
+    const record = Buffer.alloc(16);
+    record.writeUInt16BE(0xc00c, 0);
+    record.writeUInt16BE(QTYPE_A, 2);
+    record.writeUInt16BE(QCLASS_IN, 4);
+    record.writeUInt32BE(DNS_TTL, 6);
+    record.writeUInt16BE(4, 10);
+    answerIp
+      .split('.')
+      .forEach((part, index) => record.writeUInt8(Number(part), 12 + index));
+    answer = record;
+    ancount = 1;
+  }
+  if (soaName) {
+    authority = buildSoaRecord(soaName);
+    nscount = 1;
+  }
+
+  const flags = 0x8000 | (query.flags & 0x7900) | 0x0080 | (rcode & 0x0f);
   const header = Buffer.alloc(12);
-  id.copy(header, 0);
+  query.id.copy(header, 0);
   header.writeUInt16BE(flags, 2);
-  header.writeUInt16BE(counts[0], 4);
-  header.writeUInt16BE(counts[1], 6);
-  header.writeUInt16BE(counts[2], 8);
-  header.writeUInt16BE(counts[3], 10);
-  return Buffer.concat([header, question, answer || Buffer.alloc(0)]);
+  header.writeUInt16BE(query.questions.length, 4);
+  header.writeUInt16BE(ancount, 6);
+  header.writeUInt16BE(nscount, 8);
+  header.writeUInt16BE(0, 10);
+  return Buffer.concat([header, questionBytes, answer, authority]);
 }
 
-function answerA(id, question, answerIp) {
-  const record = Buffer.alloc(16);
-  record.writeUInt16BE(0xc00c, 0);
-  record.writeUInt16BE(QTYPE_A, 2);
-  record.writeUInt16BE(QCLASS_IN, 4);
-  record.writeUInt32BE(1, 6);
-  record.writeUInt16BE(4, 10);
-  answerIp.split('.').forEach((part, index) => record.writeUInt8(Number(part), 12 + index));
-  return buildResponse(id, RESPONSE_FLAGS, [1, 1, 0, 0], question, record);
-}
-
-function nxdomain(id, question) {
-  return buildResponse(id, NXDOMAIN_FLAGS, [1, 0, 0, 0], question);
-}
-
-function forward(message) {
+function forwardDns(message) {
   return new Promise((resolve) => {
     const socket = dgram.createSocket('udp4');
-    const timer = setTimeout(() => {
-      socket.close();
-      resolve(null);
-    }, 3000);
-    socket.once('message', (response) => {
-      clearTimeout(timer);
-      socket.close();
-      resolve(response);
-    });
-    socket.once('error', () => {
-      clearTimeout(timer);
-      socket.close();
-      resolve(null);
-    });
-    socket.send(message, 53, upstream, (error) => {
-      if (error) {
-        clearTimeout(timer);
+    let settled = false;
+    let timer = null;
+    const finish = (response) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      try {
         socket.close();
-        resolve(null);
-      }
+      } catch (error) {}
+      resolve(response);
+    };
+    timer = setTimeout(() => finish(null), UPSTREAM_TIMEOUT_MS);
+    socket.once('message', (response) => finish(response));
+    socket.once('error', () => finish(null));
+    socket.send(message, UPSTREAM_PORT, upstream, (error) => {
+      if (error) finish(null);
     });
   });
 }
 
-async function handleDnsQuery(message) {
+async function handleDnsMessage(message, rinfo, udp) {
   let query;
   try {
-    query = parseQuestion(message);
+    query = parseDnsQuery(message);
   } catch (error) {
-    return null;
+    return;
   }
   if (query.flags & 0x8000) {
-    return null;
+    return;
   }
-  if (((query.flags >> 11) & 0x0f) !== 0) {
-    return null;
+  if (query.questions.some((question) => question.qclass !== QCLASS_IN)) {
+    return;
   }
-  if (query.qdcount !== 1 || query.qclass !== QCLASS_IN) {
-    return null;
+  const first = query.questions[0];
+  const questionBytes = message.subarray(12, query.end);
+  const name = first.name;
+  const send = (response, verdict) => {
+    udp.send(response, rinfo.port, rinfo.address);
+    log(`dns ${rinfo.address} ${name} type=${first.qtype} -> ${verdict}`);
+  };
+
+  if (ALLOWED_SET.has(name)) {
+    if (first.qtype === QTYPE_A) {
+      send(buildDnsResponse(query, questionBytes, { ip }), ip);
+    } else {
+      send(buildDnsResponse(query, questionBytes), 'NODATA');
+    }
+    return;
   }
-  const question = message.subarray(12, query.questionEnd);
-  const domain = query.name.replace(/\.$/, '').toLowerCase();
-  if (domain.includes(HOST_MATCH)) {
-    log(`dns match ${query.name} -> ${ip}`);
-    return answerA(query.id, question, ip);
+
+  if ([...WHITELIST_SET].some((host) => hostMatches(name, host))) {
+    const response = await forwardDns(message);
+    if (response) {
+      udp.send(response, rinfo.port, rinfo.address);
+      log(`dns ${rinfo.address} ${name} type=${first.qtype} -> forwarded via ${upstream}`);
+    } else {
+      send(
+        buildDnsResponse(query, questionBytes, { rcode: 2 }),
+        `ERROR(${upstream})`
+      );
+    }
+    return;
   }
-  if (BLOCK_MATCHES.some((token) => domain.includes(token))) {
-    return nxdomain(query.id, question);
+
+  if (BLOCK_PATTERNS.some((pattern) => matchesPattern(name, pattern))) {
+    if (blockPsn) {
+      send(
+        buildDnsResponse(query, questionBytes, { rcode: 3, soaName: name }),
+        'NXDOMAIN'
+      );
+    } else if (first.qtype === QTYPE_A) {
+      send(buildDnsResponse(query, questionBytes, { ip }), ip);
+    } else {
+      send(buildDnsResponse(query, questionBytes), 'NODATA');
+    }
+    return;
   }
-  const response = await forward(message);
-  if (!response) {
-    log(`dns miss ${query.name}`);
-    return nxdomain(query.id, question);
+
+  const response = await forwardDns(message);
+  if (response) {
+    udp.send(response, rinfo.port, rinfo.address);
+    log(`dns ${rinfo.address} ${name} type=${first.qtype} -> forwarded via ${upstream}`);
+  } else {
+    send(
+      buildDnsResponse(query, questionBytes, { rcode: 2 }),
+      `ERROR(${upstream})`
+    );
   }
-  return response;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function sendFileOnce(host, file) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let connectTimer = null;
+    let stream = null;
+    const sock = net.createConnection({ host, port: PAYLOAD_PORT });
+
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      if (connectTimer) clearTimeout(connectTimer);
+      if (error) {
+        if (stream) {
+          try {
+            stream.destroy();
+          } catch (ignore) {}
+        }
+        sock.destroy();
+        reject(error);
+        return;
+      }
+      resolve();
+    };
+
+    connectTimer = setTimeout(() => {
+      finish(new Error('connect timeout'));
+    }, PAYLOAD_CONNECT_TIMEOUT_MS);
+
+    sock.once('error', (error) => finish(error));
+    sock.once('close', () => {
+      if (!settled) finish(new Error('connection closed before upload completed'));
+    });
+    sock.once('connect', () => {
+      clearTimeout(connectTimer);
+      connectTimer = null;
+      stream = fs.createReadStream(file);
+      stream.once('error', (error) => finish(error));
+      sock.once('finish', () => {
+        sock.destroy();
+        finish();
+      });
+      stream.pipe(sock);
+    });
+  });
+}
+
+async function sendPayload(host, file) {
+  const name = path.basename(file);
+  const size = fs.statSync(file).size;
+  const deadline = Date.now() + PAYLOAD_RETRY_TIMEOUT_MS;
+  let lastError = null;
+
+  while (Date.now() < deadline) {
+    try {
+      await sendFileOnce(host, file);
+      log(`payload sent ${name} (${size} bytes) -> ${host}:${PAYLOAD_PORT}`);
+      return true;
+    } catch (error) {
+      lastError = error;
+      if (Date.now() >= deadline) break;
+      await sleep(PAYLOAD_RETRY_INTERVAL_MS);
+    }
+  }
+
+  log(
+    `payload failed ${name} -> ${host}:${PAYLOAD_PORT}: ` +
+      `${(lastError && lastError.message) || lastError}`
+  );
+  return false;
+}
+
+async function runPayloadUpload(host) {
+  for (const file of payloadFiles) {
+    await sleep(payloadDelayMs);
+    const ok = await sendPayload(host, file);
+    if (!ok) {
+      log('payload upload stopped.');
+      return;
+    }
+  }
+  log(`all payloads sent -> ${host}:${PAYLOAD_PORT}`);
+}
+
+let payloadUploadStarted = false;
+
+function maybeStartPayloadUpload(remoteAddress) {
+  if (!payloadFiles || payloadFiles.length === 0 || payloadUploadStarted) {
+    return;
+  }
+  const host = (remoteAddress || '').replace(/^::ffff:/, '');
+  if (!host || host.startsWith('127.') || host === '::1') {
+    log(`skipping payload upload to loopback address ${remoteAddress}`);
+    return;
+  }
+  payloadUploadStarted = true;
+  log(
+    `starting payload upload to ${host}:${PAYLOAD_PORT} ` +
+      `(${payloadFiles.length} file(s), ${payloadDelayMs / 1000}s delay before each)`
+  );
+  runPayloadUpload(host).catch((error) => {
+    log(`payload upload error: ${(error && error.message) || error}`);
+  });
 }
 
 function resolveFile(pathname) {
@@ -278,6 +574,9 @@ const server = https.createServer(
       'Content-Length': stat.size,
       'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
     });
+    if (pathname.startsWith('/document/')) {
+      maybeStartPayloadUpload(req.socket.remoteAddress);
+    }
     if (req.method === 'HEAD') {
       res.end();
       return;
@@ -287,29 +586,33 @@ const server = https.createServer(
 );
 
 server.on('error', (error) => {
-  log(`https bind failed on ${bind}:${port}: ${error.message}`);
+  log(`https bind failed on ${ip}:${port}: ${error.message}`);
   process.exit(1);
 });
 
-server.listen(port, bind, () => {
+server.listen(port, ip, () => {
   log(`https ${ip}:${port} root=${root}`);
+  if (payloadFiles) {
+    log(
+      `payloads: ${payloadFiles.length} file(s), delay ${payloadDelayMs / 1000}s ` +
+        `-> console tcp/${PAYLOAD_PORT} after User's Guide opens`
+    );
+  }
 });
 
 const udp = dgram.createSocket({ type: 'udp4', reuseAddr: true });
-udp.on('message', async (message, rinfo) => {
-  try {
-    const response = await handleDnsQuery(message);
-    if (response) {
-      udp.send(response, rinfo.port, rinfo.address);
-    }
-  } catch (error) {
-    log(`dns error ${error.message}`);
-  }
+udp.on('message', (message, rinfo) => {
+  handleDnsMessage(message, rinfo, udp).catch((error) => {
+    log(`dns error ${(error && error.message) || error}`);
+  });
 });
 udp.on('error', (error) => {
-  log(`dns bind failed on ${bind}:${dnsPort}: ${error.message}`);
+  log(`dns bind failed on ${ip}:${dnsPort}: ${error.message}`);
   process.exit(1);
 });
-udp.bind(dnsPort, bind, () => {
-  log(`dns ${bind}:${dnsPort} upstream=${upstream}`);
+udp.bind(dnsPort, ip, () => {
+  log(
+    `dns ${ip}:${dnsPort} spoof ${[...ALLOWED_SET].join(', ')} -> ${ip}; ` +
+      `sony blocked ${blockPsn ? 'on' : 'off'}; upstream=${upstream}`
+  );
 });
