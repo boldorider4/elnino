@@ -37,8 +37,8 @@ Options:
   --cert <path>            combined certificate + private key PEM
                            (default: <root>/certs/localhost.pem)
   --log <path>             append logs to this file
-  --payloads <files>       comma-separated ELF files to send to the console's
-                           ELF loader on TCP 9021 after the User's Guide opens
+  --payloads <files>       comma-separated ELF files to send to the console
+                           ELF loader on TCP 9021 after the Users Guide opens
   --payload-delay <sec>    seconds to wait before each payload (default: 2)
   -h, --help               show this help and exit`);
   process.exit(0);
@@ -130,7 +130,7 @@ function log(message) {
 
 // Explicitly whitelisted hosts bypass BLOCK_PATTERNS and are forwarded upstream.
 const WHITELIST_HOSTS = [];
-// Domains always resolved to this machine (the PS5 User's Guide manual hosts).
+// Domains always resolved to this machine (the PS5 Users Guide manual hosts).
 const ALLOWED_HOSTS = ['manuals.playstation.net', 'manuals.playstation.sony.com'];
 // Label-aware block patterns for Sony/PlayStation domains.
 const BLOCK_PATTERNS = ['playstation', 'sonyentertainmentnetwork', 'sony.com', 'scea'];
@@ -618,7 +618,7 @@ server.listen(port, ip, () => {
   if (payloadFiles) {
     log(
       `payloads: ${payloadFiles.length} file(s), delay ${payloadDelayMs / 1000}s ` +
-        `-> console tcp/${PAYLOAD_PORT} after User's Guide opens`
+        `-> console tcp/${PAYLOAD_PORT} after Users Guide opens`
     );
   }
 });
