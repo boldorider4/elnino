@@ -8,6 +8,7 @@ const path = require('path');
 const { parseArgs } = require('util');
 
 const options = {
+  help: { type: 'boolean', short: 'h', default: false },
   root: { type: 'string', default: '.' },
   ip: { type: 'string' },
   port: { type: 'string', default: '443' },
@@ -20,6 +21,28 @@ const options = {
   'payload-delay': { type: 'string', default: '2' },
 };
 const { values: args } = parseArgs({ options, allowPositionals: false });
+if (args.help) {
+  console.log(`Usage: host.js --ip <host LAN address> [options]
+
+Serves the ElNino page over HTTPS and spoofs PlayStation DNS to this machine.
+Run with root privileges to bind ports 53 and 443.
+
+Options:
+  --ip <addr>              LAN IPv4 address to bind and answer with (required)
+  --port <n>               HTTPS TCP port (default: 443)
+  --dns-port <n>           DNS UDP port (default: 53)
+  --upstream <addr>        upstream DNS resolver (default: 8.8.8.8)
+  --no-block-psn           answer PlayStation/Sony domains with --ip instead of NXDOMAIN
+  --root <dir>             repository root to serve (default: .)
+  --cert <path>            combined certificate + private key PEM
+                           (default: <root>/certs/localhost.pem)
+  --log <path>             append logs to this file
+  --payloads <files>       comma-separated ELF files to send to the console's
+                           ELF loader on TCP 9021 after the User's Guide opens
+  --payload-delay <sec>    seconds to wait before each payload (default: 2)
+  -h, --help               show this help and exit`);
+  process.exit(0);
+}
 if (!args.ip) {
   console.error('missing --ip <host LAN address>');
   process.exit(1);
