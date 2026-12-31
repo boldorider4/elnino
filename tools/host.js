@@ -9,13 +9,32 @@ const { parseArgs } = require('util');
 
 const rawArgs = process.argv.slice(2);
 
+const useColor =
+  Boolean(process.stdout.isTTY) &&
+  !('NO_COLOR' in process.env) &&
+  !rawArgs.includes('--no-color');
+
+const ANSI = {
+  bold: '1',
+  dim: '2',
+  red: '31',
+  green: '32',
+  yellow: '33',
+  cyan: '36',
+};
+
+function paint(text, ...styles) {
+  if (!useColor || styles.length === 0) return String(text);
+  return styles.map((style) => `\x1b[${ANSI[style]}m`).join('') + text + '\x1b[0m';
+}
+
 function printHelp() {
-  console.log(`Usage: host.js --ip <host LAN address> [options]
+  console.log(`${paint('Usage: host.js --ip <host LAN address> [options]', 'bold', 'cyan')}
 
 Serves the ElNino page over HTTPS and spoofs PlayStation DNS to this machine.
 Run with root privileges to bind ports 53 and 443.
 
-Options:
+${paint('Options:', 'bold')}
   --ip <addr>              LAN IPv4 address to bind and answer with (required)
   --port <n>               HTTPS TCP port (default: 443)
   --dns-port <n>           DNS UDP port (default: 53)
@@ -28,6 +47,7 @@ Options:
   --payloads <files>       comma-separated ELF files to send to the console's
                            ELF loader on TCP 9021 after the User's Guide opens
   --payload-delay <sec>    seconds to wait before each payload (default: 2)
+  --no-color               disable colored output
   -h, --help               show this help and exit`);
 }
 
@@ -47,15 +67,18 @@ const options = {
   log: { type: 'string' },
   payloads: { type: 'string' },
   'payload-delay': { type: 'string', default: '2' },
+  'no-color': { type: 'boolean', default: false },
 };
 const { values: args } = parseArgs({ options, args: rawArgs, allowPositionals: false });
-if (!args.ip) {
-  console.error('missing --ip <host LAN address>');
+function fail(message) {
+  console.error(paint(message, 'red'));
   process.exit(1);
 }
+if (!args.ip) {
+  fail('missing --ip <host LAN address>');
+}
 if (!net.isIPv4(args.ip)) {
-  console.error(`invalid --ip <host LAN address>: ${args.ip}`);
-  process.exit(1);
+  fail(`invalid --ip <host LAN address>: ${args.ip}`);
 }
 const root = path.resolve(args.root);
 const ip = args.ip;
@@ -67,16 +90,13 @@ const certPath = args.cert || path.join(root, 'certs', 'localhost.pem');
 const logFile = args.log || null;
 const payloadDelayMs = Number(args['payload-delay']) * 1000;
 if (!Number.isFinite(payloadDelayMs) || payloadDelayMs < 0) {
-  console.error('invalid --payload-delay');
-  process.exit(1);
+  fail('invalid --payload-delay');
 }
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
-  console.error('invalid --port');
-  process.exit(1);
+  fail('invalid --port');
 }
 if (!Number.isInteger(dnsPort) || dnsPort < 1 || dnsPort > 65535) {
-  console.error('invalid --dns-port');
-  process.exit(1);
+  fail('invalid --dns-port');
 }
 
 const PAYLOAD_PORT = 9021;
@@ -98,8 +118,7 @@ if (args.payloads !== undefined) {
     .filter((entry) => entry.length > 0)
     .map((entry) => path.resolve(expandHome(entry)));
   if (payloadFiles.length === 0) {
-    console.error('--payloads requires at least one file');
-    process.exit(1);
+    fail('--payloads requires at least one file');
   }
   for (const file of payloadFiles) {
     try {
@@ -107,8 +126,7 @@ if (args.payloads !== undefined) {
         throw new Error('not a file');
       }
     } catch (error) {
-      console.error(`payload file not found: ${file}`);
-      process.exit(1);
+      fail(`payload file not found: ${file}`);
     }
   }
 }
@@ -124,9 +142,23 @@ const MIME = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
-function log(message) {
-  const line = `[${new Date().toISOString()}] ${message}`;
-  console.log(line);
+function log(message, style) {
+  const timestamp = new Date().toISOString();
+  const prefix = `[${timestamp}]`;
+  const line = `${prefix} ${message}`;
+  if (useColor) {
+    let body = message;
+    if (typeof style === 'function') {
+      body = style(message);
+    } else if (Array.isArray(style)) {
+      body = paint(message, ...style);
+    } else if (style) {
+      body = paint(message, style);
+    }
+    console.log(`${paint(prefix, 'dim')} ${body}`);
+  } else {
+    console.log(line);
+  }
   if (logFile) {
     fs.appendFileSync(logFile, line + '\n');
   }
@@ -362,7 +394,15 @@ async function handleDnsMessage(message, rinfo, udp) {
   const name = first.name;
   const send = (response, verdict) => {
     udp.send(response, rinfo.port, rinfo.address);
-    log(`dns ${rinfo.address} ${name} type=${first.qtype} -> ${verdict}`);
+    let style = 'green';
+    if (verdict === 'NXDOMAIN' || verdict === 'NODATA') {
+      style = 'yellow';
+    } else if (String(verdict).startsWith('ERROR')) {
+      style = 'red';
+    } else if (String(verdict).startsWith('forwarded')) {
+      style = 'cyan';
+    }
+    log(`dns ${rinfo.address} ${name} type=${first.qtype} -> ${verdict}`, style);
   };
 
   if (ALLOWED_SET.has(name)) {
@@ -378,7 +418,10 @@ async function handleDnsMessage(message, rinfo, udp) {
     const response = await forwardDns(message);
     if (response) {
       udp.send(response, rinfo.port, rinfo.address);
-      log(`dns ${rinfo.address} ${name} type=${first.qtype} -> forwarded via ${upstream}`);
+      log(
+        `dns ${rinfo.address} ${name} type=${first.qtype} -> forwarded via ${upstream}`,
+        'cyan'
+      );
     } else {
       send(
         buildDnsResponse(query, questionBytes, { rcode: 2 }),
@@ -405,7 +448,10 @@ async function handleDnsMessage(message, rinfo, udp) {
   const response = await forwardDns(message);
   if (response) {
     udp.send(response, rinfo.port, rinfo.address);
-    log(`dns ${rinfo.address} ${name} type=${first.qtype} -> forwarded via ${upstream}`);
+    log(
+      `dns ${rinfo.address} ${name} type=${first.qtype} -> forwarded via ${upstream}`,
+      'cyan'
+    );
   } else {
     send(
       buildDnsResponse(query, questionBytes, { rcode: 2 }),
@@ -473,7 +519,10 @@ async function sendPayload(host, file) {
   while (Date.now() < deadline) {
     try {
       await sendFileOnce(host, file);
-      log(`payload sent ${name} (${size} bytes) -> ${host}:${PAYLOAD_PORT}`);
+      log(
+        `payload sent ${name} (${size} bytes) -> ${host}:${PAYLOAD_PORT}`,
+        'green'
+      );
       return true;
     } catch (error) {
       lastError = error;
@@ -484,7 +533,8 @@ async function sendPayload(host, file) {
 
   log(
     `payload failed ${name} -> ${host}:${PAYLOAD_PORT}: ` +
-      `${(lastError && lastError.message) || lastError}`
+      `${(lastError && lastError.message) || lastError}`,
+    'red'
   );
   return false;
 }
@@ -494,11 +544,11 @@ async function runPayloadUpload(host) {
     await sleep(payloadDelayMs);
     const ok = await sendPayload(host, file);
     if (!ok) {
-      log('payload upload stopped.');
+      log('payload upload stopped.', 'red');
       return;
     }
   }
-  log(`all payloads sent -> ${host}:${PAYLOAD_PORT}`);
+  log(`all payloads sent -> ${host}:${PAYLOAD_PORT}`, 'green');
 }
 
 let payloadUploadStarted = false;
@@ -509,16 +559,17 @@ function maybeStartPayloadUpload(remoteAddress) {
   }
   const host = (remoteAddress || '').replace(/^::ffff:/, '');
   if (!host || host.startsWith('127.') || host === '::1') {
-    log(`skipping payload upload to loopback address ${remoteAddress}`);
+    log(`skipping payload upload to loopback address ${remoteAddress}`, 'yellow');
     return;
   }
   payloadUploadStarted = true;
   log(
     `starting payload upload to ${host}:${PAYLOAD_PORT} ` +
-      `(${payloadFiles.length} file(s), ${payloadDelayMs / 1000}s delay before each)`
+      `(${payloadFiles.length} file(s), ${payloadDelayMs / 1000}s delay before each)`,
+    'cyan'
   );
   runPayloadUpload(host).catch((error) => {
-    log(`payload upload error: ${(error && error.message) || error}`);
+    log(`payload upload error: ${(error && error.message) || error}`, 'red');
   });
 }
 
@@ -561,7 +612,7 @@ const server = https.createServer(
     try {
       pathname = decodeURIComponent(new URL(req.url, 'https://localhost').pathname);
     } catch (error) {
-      log(`${req.method} ${req.url} 400`);
+      log(`${req.method} ${req.url} 400`, 'yellow');
       res.writeHead(400);
       res.end('bad request');
       return;
@@ -577,27 +628,30 @@ const server = https.createServer(
       });
       req.on('end', () => {
         const body = Buffer.concat(chunks).toString('utf8').replace(/\s+/g, ' ').slice(0, 800);
-        log(`POST ${req.url} ${size} ${body}`);
+        log(
+          `POST ${req.url} ${size} ${body}`,
+          (text) => text.replace(/^POST/, paint('POST', 'bold', 'cyan'))
+        );
         res.writeHead(204);
         res.end();
       });
       return;
     }
     if (req.method !== 'GET' && req.method !== 'HEAD') {
-      log(`${req.method} ${req.url} 405`);
+      log(`${req.method} ${req.url} 405`, 'yellow');
       res.writeHead(405);
       res.end('method not allowed');
       return;
     }
     const file = resolveFile(pathname);
     if (!file) {
-      log(`${req.method} ${pathname} 404`);
+      log(`${req.method} ${pathname} 404`, 'yellow');
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('not found');
       return;
     }
     const stat = fs.statSync(file);
-    log(`${req.method} ${pathname} 200 ${path.relative(root, file)}`);
+    log(`${req.method} ${pathname} 200 ${path.relative(root, file)}`, 'green');
     res.writeHead(200, {
       'Cache-Control': 'no-store',
       'Content-Length': stat.size,
@@ -615,16 +669,17 @@ const server = https.createServer(
 );
 
 server.on('error', (error) => {
-  log(`https bind failed on ${ip}:${port}: ${error.message}`);
+  log(`https bind failed on ${ip}:${port}: ${error.message}`, 'red');
   process.exit(1);
 });
 
 server.listen(port, ip, () => {
-  log(`https ${ip}:${port} root=${root}`);
+  log(`https ${ip}:${port} root=${root}`, ['cyan', 'bold']);
   if (payloadFiles) {
     log(
       `payloads: ${payloadFiles.length} file(s), delay ${payloadDelayMs / 1000}s ` +
-        `-> console tcp/${PAYLOAD_PORT} after Users Guide opens`
+        `-> console tcp/${PAYLOAD_PORT} after Users Guide opens`,
+      'cyan'
     );
   }
 });
@@ -632,16 +687,17 @@ server.listen(port, ip, () => {
 const udp = dgram.createSocket({ type: 'udp4', reuseAddr: true });
 udp.on('message', (message, rinfo) => {
   handleDnsMessage(message, rinfo, udp).catch((error) => {
-    log(`dns error ${(error && error.message) || error}`);
+    log(`dns error ${(error && error.message) || error}`, 'red');
   });
 });
 udp.on('error', (error) => {
-  log(`dns bind failed on ${ip}:${dnsPort}: ${error.message}`);
+  log(`dns bind failed on ${ip}:${dnsPort}: ${error.message}`, 'red');
   process.exit(1);
 });
 udp.bind(dnsPort, ip, () => {
   log(
     `dns ${ip}:${dnsPort} spoof ${[...ALLOWED_SET].join(', ')} -> ${ip}; ` +
-      `sony blocked ${blockPsn ? 'on' : 'off'}; upstream=${upstream}`
+      `sony blocked ${blockPsn ? 'on' : 'off'}; upstream=${upstream}`,
+    ['cyan', 'bold']
   );
 });
