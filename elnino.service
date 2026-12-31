@@ -1,10 +1,10 @@
 [Unit]
-Description=Relapse dev stack (DNS spoofer + API server)
+Description=El Nino dev stack (DNS spoofer + API server)
 After=network.target
 
 [Service]
 Type=simple
-# Adjust to taste, or override with a drop-in: systemctl edit relapse
+# Adjust to taste, or override with a drop-in: systemctl edit elnino
 Environment=SPOOF_DNS=192.168.1.2
 Environment=REAL_DNS=8.8.8.8
 Environment=PLDMGR_PATH=%HOME/repos/elnino/payloads/pldmgr_v0.6.6.elf
